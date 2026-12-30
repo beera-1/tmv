@@ -1,15 +1,13 @@
-import asyncio
-import html
-import logging
 import os
 import re
-import threading
-from datetime import datetime, timezone
-from urllib.parse import unquote, urlparse
+import asyncio
+import logging
+from datetime import datetime
+from urllib.parse import urlparse, unquote
 
 import cloudscraper
-from motor.motor_asyncio import AsyncIOMotorClient
 from pyrogram import Client
+from motor.motor_asyncio import AsyncIOMotorClient
 
 from configs import *
 
@@ -22,7 +20,6 @@ os.makedirs("downloads", exist_ok=True)
 logging.basicConfig(level=logging.INFO)
 
 scraper = cloudscraper.create_scraper(delay=10, browser="chrome")
-_scraper_lock = threading.Lock()
 THUMB_PATH = os.path.join(os.path.dirname(__file__), "thumb.jpg")
 
 
@@ -44,16 +41,13 @@ User = Client(
 
 def _download_sync(url: str, local_filename: str) -> bool:
     try:
-        with _scraper_lock:
-            response = scraper.get(url, stream=True, timeout=30)
-            if response.status_code != 200:
-                logging.warning(f"Download HTTP {response.status_code} for {url}")
-                return False
+        response = scraper.get(url, stream=True, timeout=30)
+        if response.status_code == 200:
             with open(local_filename, "wb") as f:
                 for chunk in response.iter_content(chunk_size=8192):
                     if chunk:
                         f.write(chunk)
-        return os.path.exists(local_filename) and os.path.getsize(local_filename) > 0
+            return os.path.exists(local_filename) and os.path.getsize(local_filename) > 0
     except Exception as e:
         logging.error(f"Download exception for {url}: {e}")
     return False
@@ -61,8 +55,6 @@ def _download_sync(url: str, local_filename: str) -> bool:
 
 async def download_file(url: str, local_filename: str) -> bool:
     for attempt in range(3):
-        if os.path.exists(local_filename):
-            os.remove(local_filename)
         success = await asyncio.to_thread(_download_sync, url, local_filename)
         if success:
             logging.info(f"✅ Downloaded {local_filename} successfully.")
@@ -132,11 +124,9 @@ async def send_new_link_notification(links):
 
         try:
             clean_name = os.path.basename(local_filename)
-            safe_name = html.escape(clean_name)
-            safe_category = html.escape(str(category))
             caption = (
-                f"<b>{safe_name}\n\n"
-                f"#{safe_category} #1TMV\n\n"
+                f"<b>{clean_name}\n\n"
+                f"#{category} #1TMV\n\n"
                 f"Powered By ✨ @AddaFileZ</b>"
             )
 
@@ -159,10 +149,9 @@ async def send_new_link_notification(links):
                 )
 
             # Send to RSS Channel
-            rss_chat = globals().get("RSS_CHAT")
-            if rss_chat:
+            if "RSS_CHAT" in globals() and RSS_CHAT:
                 await User.send_document(
-                    chat_id=rss_chat,
+                    chat_id=RSS_CHAT,
                     document=local_filename,
                     thumb=thumb,
                     caption=caption
@@ -234,16 +223,13 @@ class Database:
                 "name": link["name"],
                 "link": link_path,
                 "category": link.get("category", "Movies"),
-                "added_on": datetime.now(timezone.utc),
+                "added_on": datetime.utcnow(),
             }
 
             await self.links_coll.insert_one(new_doc)
             logging.info(f"[DB] New document inserted: {new_doc['name']}")
 
-            try:
-                await send_new_link_notification([link])
-            except Exception as e:
-                logging.error(f"[notify] Error sending notification for {new_doc['name']}: {e}", exc_info=True)
+            await send_new_link_notification([link])
 
 
 # ============================================================
