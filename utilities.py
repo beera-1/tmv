@@ -1,10 +1,9 @@
 import asyncio
 import logging
 import re
-import threading
 import traceback
-from datetime import datetime, timezone
-from urllib.parse import unquote, urljoin
+from datetime import datetime
+from urllib.parse import urlparse, urljoin
 
 import aiohttp
 from aiohttp import web
@@ -21,7 +20,6 @@ from database import db
 # ============================================================
 
 scraper = cloudscraper.create_scraper(delay=10, browser="chrome")
-_scraper_lock = threading.Lock()
 
 # Strictly matches valid forum release threads (5+ digit IDs)
 # Explicitly rejects index/pagination links such as '183-0/'
@@ -34,16 +32,6 @@ TOPIC_REGEX = re.compile(r"/index\.php\?/forums/topic/([1-9]\d{4,})-([^/]+)", re
 
 def fix_url(href: str) -> str:
     return href if href.startswith("http") else urljoin(BASE_URL, href)
-
-
-def is_valid_topic_url(url: str) -> bool:
-    match = TOPIC_REGEX.search(url)
-    if not match:
-        return False
-    slug = unquote(match.group(2)).strip()
-    if len(slug) < 3 or url.endswith("%20") or url.endswith(" "):
-        return False
-    return True
 
 
 def categorize_content(title: str) -> str:
@@ -77,19 +65,11 @@ def get_size_in_bytes(text):
 # FETCH PAGE
 # ============================================================
 
-def _scraper_get_sync(url: str):
-    with _scraper_lock:
-        return scraper.get(url, timeout=30)
-
-
 async def fetch(url):
     try:
-        response = await asyncio.to_thread(_scraper_get_sync, url)
+        response = await asyncio.to_thread(scraper.get, url, timeout=30)
         if response.status_code == 404:
             logging.warning(f"Page not found (404): {url}")
-            return None
-        if response.status_code in (403, 429, 503):
-            logging.warning(f"Blocked/rate-limited ({response.status_code}): {url}")
             return None
         response.raise_for_status()
         return response.text
@@ -110,9 +90,6 @@ async def parse_links(html):
         href = link["href"]
         if TOPIC_REGEX.search(href):
             clean_href = fix_url(href.split("&")[0].rstrip("/"))
-            if not is_valid_topic_url(clean_href):
-                logging.debug(f"Skipping malformed/truncated topic URL: {clean_href}")
-                continue
             if clean_href not in links:
                 links.append(clean_href)
             if len(links) == 20:
@@ -128,7 +105,6 @@ async def parse_links(html):
 async def fetch_attachments(page_url):
     html = await fetch(page_url)
     if not html:
-        logging.warning(f"Empty/unreadable HTML for {page_url}")
         return None
 
     episode_pattern = re.compile(r"E(?:P)?(\d{1,2})", re.IGNORECASE)
@@ -152,13 +128,11 @@ async def fetch_attachments(page_url):
     highest_episode_range = (0, 0)
 
     search_scope = content_div if content_div else soup
-    attachment_links_found = 0
 
     for link in search_scope.find_all("a", href=True):
         href = link["href"]
         if "attachment.php" not in href:
             continue
-        attachment_links_found += 1
 
         link_text = link.get_text(strip=True)
         if not link_text:
@@ -200,7 +174,7 @@ async def fetch_attachments(page_url):
                 highest_season = season_number
                 highest_episode_range = (episode_start, episode_end)
                 season_based_links = [item]
-            elif season_number == highest_season and episode_end == highest_episode_range[1]:
+            elif season_number == highest_season and episode_start <= highest_episode_range[1]:
                 season_based_links.append(item)
             continue
 
@@ -225,18 +199,16 @@ async def fetch_attachments(page_url):
         final_links = all_qualities
 
     if not final_links:
-        logging.warning(f"No usable attachments found ({attachment_links_found} raw links) for {page_url}")
         return None
 
     document = {
         "page_url": page_url,
         "img_url": img_url,
         "links": final_links,
-        "added_on": datetime.now(timezone.utc),
+        "added_on": datetime.utcnow(),
     }
 
     await db.add_document(document)
-    logging.info(f"Saved {len(final_links)} attachments for {page_url}")
     return document
 
 
@@ -251,9 +223,7 @@ async def start_processing():
         for li_link in fetched_links:
             logging.info(f"Fetching attachments from {li_link}")
             try:
-                doc = await fetch_attachments(li_link)
-                if doc is None:
-                    logging.warning(f"Skipped/failed storing attachments for {li_link}")
+                await fetch_attachments(li_link)
             except Exception as e:
                 logging.error(f"Error processing {li_link}: {e}", exc_info=True)
             await asyncio.sleep(2)
@@ -300,17 +270,17 @@ async def ping_main_server():
     except Exception as e:
         logging.error(f"Error Starting User: {e}", exc_info=True)
 
-    timeout = aiohttp.ClientTimeout(total=10)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        while True:
-            await asyncio.sleep(250)
-            try:
+    while True:
+        await asyncio.sleep(250)
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(SERVER_URL) as resp:
                     logging.info(f"Pinged server with response: {resp.status}")
-            except (asyncio.TimeoutError, TimeoutError):
-                logging.warning("Couldn't connect to the site URL.")
-            except Exception:
-                logging.exception("Unexpected error while pinging server")
+        except (asyncio.TimeoutError, TimeoutError):
+            logging.warning("Couldn't connect to the site URL.")
+        except Exception:
+            traceback.print_exc()
 
 
 async def stop_user():
