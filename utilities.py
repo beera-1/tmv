@@ -1,9 +1,8 @@
-
 import asyncio
 import logging
 import re
-import traceback
-from datetime import datetime
+import threading
+from datetime import datetime, timezone
 from urllib.parse import urljoin
 
 import aiohttp
@@ -23,6 +22,7 @@ scraper = cloudscraper.create_scraper(
     delay=10,
     browser="chrome"
 )
+_scraper_lock = threading.Lock()
 
 PROCESS_LOCK = asyncio.Lock()
 
@@ -120,12 +120,16 @@ def get_size_in_bytes(text):
 # FETCH PAGE
 # ============================================================
 
+def _scraper_get_sync(url: str):
+    with _scraper_lock:
+        return scraper.get(url, timeout=30)
+
+
 async def fetch(url):
     try:
         response = await asyncio.to_thread(
-            scraper.get,
-            url,
-            timeout=30
+            _scraper_get_sync,
+            url
         )
 
         if response.status_code == 404:
@@ -165,15 +169,12 @@ async def parse_links(html):
 
         topic_id = match.group(1)
 
-        # Prevent duplicate topic links on the same page.
         if topic_id in seen_topic_ids:
             continue
 
         seen_topic_ids.add(topic_id)
 
-        # Keep the topic URL clean.
         clean_href = href.split("&", 1)[0].rstrip("/")
-
         full_url = fix_url(clean_href)
 
         if full_url:
@@ -206,7 +207,6 @@ async def fetch_attachments(page_url):
         )
         return None
 
-    # Persistent duplicate-topic protection.
     if await db.is_topic_processed(topic_id):
         logging.info(
             "Skipping already processed topic: %s",
@@ -271,7 +271,6 @@ async def fetch_attachments(page_url):
 
         size_in_bytes = None
 
-        # Find attachment size in nearby text.
         for sibling in anchor.find_all_next(
             string=True,
             limit=8
@@ -313,10 +312,6 @@ async def fetch_attachments(page_url):
             "category": categorize_content(clean_link_text)
         }
 
-        # ----------------------------------------------------
-        # TV SHOW SEASON BATCH
-        # ----------------------------------------------------
-
         season_match = non_episode_regex.search(link_text)
 
         if season_match:
@@ -347,15 +342,11 @@ async def fetch_attachments(page_url):
 
             elif (
                 season_number == highest_season
-                and episode_start <= highest_episode_range[1]
+                and episode_end == highest_episode_range[1]
             ):
                 season_based_links.append(item)
 
             continue
-
-        # ----------------------------------------------------
-        # TV SHOW SINGLE EPISODE
-        # ----------------------------------------------------
 
         episode_matches = episode_pattern.findall(link_text)
 
@@ -373,15 +364,7 @@ async def fetch_attachments(page_url):
 
             continue
 
-        # ----------------------------------------------------
-        # MOVIE / OTHER QUALITIES
-        # ----------------------------------------------------
-
         all_qualities.append(item)
-
-    # --------------------------------------------------------
-    # SELECT FINAL ATTACHMENTS
-    # --------------------------------------------------------
 
     if season_based_links:
         final_links = season_based_links
@@ -399,7 +382,6 @@ async def fetch_attachments(page_url):
         )
         return None
 
-    # Remove duplicate attachment URLs inside this topic.
     unique_links = []
     seen_links = set()
 
@@ -420,7 +402,7 @@ async def fetch_attachments(page_url):
         "page_url": page_url,
         "img_url": img_url,
         "links": unique_links,
-        "added_on": datetime.utcnow()
+        "added_on": datetime.now(timezone.utc)
     }
 
     await db.add_document(document)
@@ -439,7 +421,6 @@ async def fetch_attachments(page_url):
 # ============================================================
 
 async def start_processing():
-    # Prevent overlapping scraping cycles.
     if PROCESS_LOCK.locked():
         logging.warning(
             "Previous scraping cycle is still running. Skipping."
@@ -449,7 +430,6 @@ async def start_processing():
     async with PROCESS_LOCK:
         logging.info("Starting scraper cycle...")
 
-        # Retry failed Telegram notifications.
         try:
             await db.retry_pending_notifications()
         except Exception as error:
@@ -586,29 +566,27 @@ async def ping_main_server():
             exc_info=True
         )
 
-    while True:
-        await asyncio.sleep(250)
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        while True:
+            await asyncio.sleep(250)
 
-        try:
-            timeout = aiohttp.ClientTimeout(total=10)
-
-            async with aiohttp.ClientSession(
-                timeout=timeout
-            ) as session:
-
+            try:
                 async with session.get(SERVER_URL) as response:
                     logging.info(
                         "Pinged server with response: %s",
                         response.status
                     )
 
-        except (asyncio.TimeoutError, TimeoutError):
-            logging.warning(
-                "Couldn't connect to the site URL."
-            )
+            except (asyncio.TimeoutError, TimeoutError):
+                logging.warning(
+                    "Couldn't connect to the site URL."
+                )
 
-        except Exception:
-            traceback.print_exc()
+            except Exception:
+                logging.exception(
+                    "Unexpected error while pinging server"
+                )
 
 
 # ============================================================
