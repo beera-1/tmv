@@ -1,7 +1,9 @@
+
 import os
 import re
 import asyncio
 import logging
+import uuid
 from datetime import datetime
 from urllib.parse import urlparse, unquote
 
@@ -22,9 +24,12 @@ logging.basicConfig(level=logging.INFO)
 scraper = cloudscraper.create_scraper(delay=10, browser="chrome")
 THUMB_PATH = os.path.join(os.path.dirname(__file__), "thumb.jpg")
 
+DOWNLOAD_LOCK = asyncio.Lock()
+
 
 # ============================================================
 # USER CLIENT
+# IMPORTANT: utilities.py imports this same User instance.
 # ============================================================
 
 User = Client(
@@ -41,29 +46,56 @@ User = Client(
 
 def _download_sync(url: str, local_filename: str) -> bool:
     try:
-        response = scraper.get(url, stream=True, timeout=30)
-        if response.status_code == 200:
-            with open(local_filename, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-            return os.path.exists(local_filename) and os.path.getsize(local_filename) > 0
-    except Exception as e:
-        logging.error(f"Download exception for {url}: {e}")
-    return False
+        response = scraper.get(url, stream=True, timeout=60)
+        response.raise_for_status()
+
+        with open(local_filename, "wb") as file:
+            for chunk in response.iter_content(chunk_size=1024 * 64):
+                if chunk:
+                    file.write(chunk)
+
+        return (
+            os.path.exists(local_filename)
+            and os.path.getsize(local_filename) > 0
+        )
+
+    except Exception as error:
+        logging.error("Download error for %s: %s", url, error)
+        return False
+
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
 
 
 async def download_file(url: str, local_filename: str) -> bool:
-    for attempt in range(3):
-        success = await asyncio.to_thread(_download_sync, url, local_filename)
+    for attempt in range(1, 4):
+        success = await asyncio.to_thread(
+            _download_sync,
+            url,
+            local_filename
+        )
+
         if success:
-            logging.info(f"✅ Downloaded {local_filename} successfully.")
+            logging.info("Downloaded successfully: %s", local_filename)
             return True
-        logging.warning(f"⚠️ Fetch failed: {url} (attempt {attempt + 1}/3)")
+
+        logging.warning(
+            "Download failed (%s/3): %s",
+            attempt,
+            url
+        )
+
         await asyncio.sleep(2)
 
     if os.path.exists(local_filename):
-        os.remove(local_filename)
+        try:
+            os.remove(local_filename)
+        except OSError:
+            pass
+
     return False
 
 
@@ -77,23 +109,33 @@ def clean_filename(name: str) -> str:
 
     name = unquote(str(name).strip())
 
-    # Remove site domain patterns
     name = re.sub(
-        r"^\s*(?:www\.)?[a-zA-Z0-9-]+\.(?:com|net|org|in|co|cc|me|tv|to|io|site|online|xyz)(?:\s*[-_:]\s*|\s+)",
+        r"^\s*(?:www\.)?[a-zA-Z0-9-]+\."
+        r"(?:com|net|org|in|co|cc|me|tv|to|io|site|online|xyz)"
+        r"(?:\s*[-_:]\s*|\s+)",
         "",
         name,
         flags=re.IGNORECASE
     )
-    name = re.sub(r'^\s*(\S*TamilMV\S*[\s-]*)+', '', name, flags=re.I)
-    name = re.sub(r'[\\/*?:"<>|]', "_", name)
 
-    # Strips leading hyphens and spaces to prevent duplicate dashes
+    name = re.sub(
+        r"^\s*(\S*TamilMV\S*[\s-]*)+",
+        "",
+        name,
+        flags=re.IGNORECASE
+    )
+
+    name = re.sub(r'[\\/*?:"<>|]', "_", name)
     name = re.sub(r"^[\s\-_]+", "", name).strip()
+
+    if not name:
+        name = "Unknown"
 
     if not name.lower().endswith(".torrent"):
         name += ".torrent"
 
     prefix = "@AddaFileZ"
+
     if not name.lower().startswith(prefix.lower()):
         name = f"{prefix} - {name}"
 
@@ -102,37 +144,48 @@ def clean_filename(name: str) -> str:
 
 # ============================================================
 # SEND NEW LINK NOTIFICATION
+# Returns True only when the group upload and leech command
+# succeed. Failed notifications remain pending in MongoDB.
 # ============================================================
 
-async def send_new_link_notification(links):
+async def send_new_link_notification(link):
+    if not link or not link.get("link"):
+        return False
+
     if not User.is_connected:
         await User.start()
 
-    if not links:
-        return
+    filename = clean_filename(link.get("name", "file"))
+    category = link.get("category", "Movies")
 
-    for link in links:
-        filename = clean_filename(link.get("name", "file"))
-        local_filename = os.path.join("downloads", filename)
-        category = link.get("category", "Movies")
+    # Unique local filename avoids collisions.
+    local_filename = os.path.join(
+        "downloads",
+        f"{uuid.uuid.uuid4().hex}_{filename}"
+    )
 
-        logging.info(f"📁 Processing: {filename}")
-
-        downloaded = await download_file(link["link"], local_filename)
-        if not downloaded:
-            continue
-
+    async with DOWNLOAD_LOCK:
         try:
-            clean_name = os.path.basename(local_filename)
+            logging.info("Processing attachment: %s", filename)
+
+            downloaded = await download_file(
+                link["link"],
+                local_filename
+            )
+
+            if not downloaded:
+                logging.error("Could not download: %s", filename)
+                return False
+
             caption = (
-                f"<b>{clean_name}\n\n"
+                f"<b>{filename}\n\n"
                 f"#{category} #1TMV\n\n"
                 f"Powered By ✨ @AddaFileZ</b>"
             )
 
             thumb = THUMB_PATH if os.path.exists(THUMB_PATH) else None
 
-            # Send document to group
+            # Upload to main group.
             sent_msg = await User.send_document(
                 chat_id=GROUP_ID,
                 document=local_filename,
@@ -140,35 +193,55 @@ async def send_new_link_notification(links):
                 caption=caption
             )
 
-            # Trigger leech command
-            if sent_msg:
-                await User.send_message(
-                    chat_id=GROUP_ID,
-                    text="/qbleech1",
-                    reply_to_message_id=sent_msg.id
-                )
+            if not sent_msg:
+                return False
 
-            # Send to RSS Channel
+            # Trigger leech command.
+            await User.send_message(
+                chat_id=GROUP_ID,
+                text="/qbleech1",
+                reply_to_message_id=sent_msg.id
+            )
+
+            # Optional RSS channel.
             if "RSS_CHAT" in globals() and RSS_CHAT:
-                await User.send_document(
-                    chat_id=RSS_CHAT,
-                    document=local_filename,
-                    thumb=thumb,
-                    caption=caption
-                )
+                try:
+                    await User.send_document(
+                        chat_id=RSS_CHAT,
+                        document=local_filename,
+                        thumb=thumb,
+                        caption=caption
+                    )
+                except Exception as error:
+                    logging.error(
+                        "RSS upload failed for %s: %s",
+                        filename,
+                        error,
+                        exc_info=True
+                    )
 
-            logging.info(f"✅ Sent successfully: {clean_name}")
+            logging.info("Successfully sent: %s", filename)
+            return True
 
-        except Exception as e:
-            logging.error(f"[send_document] Error: {e}", exc_info=True)
+        except Exception as error:
+            logging.error(
+                "Notification failed for %s: %s",
+                filename,
+                error,
+                exc_info=True
+            )
+            return False
 
         finally:
             if os.path.exists(local_filename):
                 try:
                     os.remove(local_filename)
-                    logging.info(f"🗑️ Removed: {local_filename}")
-                except Exception as e:
-                    logging.warning(f"Could not remove {local_filename}: {e}")
+                except OSError as error:
+                    logging.warning(
+                        "Could not remove %s: %s",
+                        local_filename,
+                        error
+                    )
 
 
 # ============================================================
@@ -178,19 +251,85 @@ async def send_new_link_notification(links):
 class Database:
 
     def __init__(self, url, db_name):
-        self.db = AsyncIOMotorClient(url)[db_name]
+        self.client = AsyncIOMotorClient(
+            url,
+            serverSelectionTimeoutMS=20000,
+            connectTimeoutMS=20000
+        )
+
+        self.db = self.client[db_name]
+
         self.users_coll = self.db.users
         self.links_coll = self.db.attachments
+        self.topics_coll = self.db.processed_topics
+
+        self._indexes_ready = False
+        self._index_lock = asyncio.Lock()
+
+    # --------------------------------------------------------
+    # INDEXES
+    # --------------------------------------------------------
+
+    async def ensure_indexes(self):
+        if self._indexes_ready:
+            return
+
+        async with self._index_lock:
+            if self._indexes_ready:
+                return
+
+            try:
+                await self.links_coll.create_index(
+                    "link",
+                    unique=True,
+                    name="unique_attachment_link"
+                )
+            except Exception as error:
+                logging.warning(
+                    "Attachment index could not be created: %s",
+                    error
+                )
+
+            try:
+                await self.topics_coll.create_index(
+                    "topic_id",
+                    unique=True,
+                    name="unique_processed_topic"
+                )
+            except Exception as error:
+                logging.warning(
+                    "Topic index could not be created: %s",
+                    error
+                )
+
+            self._indexes_ready = True
+
+    # --------------------------------------------------------
+    # USERS
+    # --------------------------------------------------------
 
     async def add_user(self, user_id):
-        if not await self.is_present(user_id):
-            await self.users_coll.insert_one({"id": int(user_id)})
+        user_id = int(user_id)
+
+        await self.users_coll.update_one(
+            {"id": user_id},
+            {"$setOnInsert": {"id": user_id}},
+            upsert=True
+        )
 
     async def is_present(self, user_id):
-        return bool(await self.users_coll.find_one({"id": int(user_id)}))
+        return bool(
+            await self.users_coll.find_one(
+                {"id": int(user_id)}
+            )
+        )
 
     async def total_users(self):
         return await self.users_coll.count_documents({})
+
+    # --------------------------------------------------------
+    # ATTACHMENT DATABASE
+    # --------------------------------------------------------
 
     async def count_all_links(self):
         return await self.links_coll.count_documents({})
@@ -198,42 +337,187 @@ class Database:
     async def search_movie(self, movie_name):
         regex_query = {
             "name": {
-                "$regex": re.escape(movie_name).replace(r"\ ", r".*"),
-                "$options": "i",
+                "$regex": re.escape(movie_name).replace(
+                    r"\ ",
+                    r".*"
+                ),
+                "$options": "i"
             }
         }
-        return await self.links_coll.find(regex_query).to_list(length=None)
+
+        return await self.links_coll.find(
+            regex_query
+        ).to_list(length=None)
 
     async def get_last_documents(self, count):
-        return await self.links_coll.find({}).sort("added_on", -1).limit(count).to_list(count)
+        return await self.links_coll.find(
+            {}
+        ).sort(
+            "added_on", -1
+        ).limit(
+            count
+        ).to_list(count)
+
+    # --------------------------------------------------------
+    # TOPIC TRACKING
+    # --------------------------------------------------------
+
+    async def is_topic_processed(self, topic_id):
+        await self.ensure_indexes()
+
+        if not topic_id:
+            return False
+
+        return bool(
+            await self.topics_coll.find_one(
+                {"topic_id": str(topic_id)}
+            )
+        )
+
+    async def mark_topic_processed(self, topic_id, page_url):
+        await self.ensure_indexes()
+
+        if not topic_id:
+            return
+
+        await self.topics_coll.update_one(
+            {"topic_id": str(topic_id)},
+            {
+                "$set": {
+                    "topic_id": str(topic_id),
+                    "page_url": page_url,
+                    "processed_at": datetime.utcnow()
+                }
+            },
+            upsert=True
+        )
+
+        logging.info("Topic marked processed: %s", topic_id)
+
+    # --------------------------------------------------------
+    # ADD DOCUMENTS
+    # --------------------------------------------------------
 
     async def add_document(self, document):
+        await self.ensure_indexes()
+
         img_url = document.get("img_url")
+        page_url = document.get("page_url")
+        topic_id = document.get("topic_id")
 
-        for link in document.get("links", []):
-            parsed = urlparse(link["link"])
-            link_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        links = document.get("links", [])
 
-            # Prevent duplicate uploads and database writes
-            if await self.links_coll.find_one({"link": link_path}):
+        if not links:
+            return 0
+
+        inserted_count = 0
+
+        for link in links:
+            original_url = link.get("link")
+
+            if not original_url:
                 continue
+
+            parsed = urlparse(original_url)
+
+            link_path = parsed.path
+
+            if parsed.query:
+                link_path += f"?{parsed.query}"
 
             new_doc = {
                 "img_url": img_url,
-                "name": link["name"],
+                "name": link.get("name", "Unknown"),
                 "link": link_path,
+                "original_url": original_url,
                 "category": link.get("category", "Movies"),
                 "added_on": datetime.utcnow(),
+                "page_url": page_url,
+                "topic_id": str(topic_id) if topic_id else None,
+                "notification_sent": False
             }
 
-            await self.links_coll.insert_one(new_doc)
-            logging.info(f"[DB] New document inserted: {new_doc['name']}")
+            try:
+                result = await self.links_coll.update_one(
+                    {"link": link_path},
+                    {"$setOnInsert": new_doc},
+                    upsert=True
+                )
 
-            await send_new_link_notification([link])
+                if result.upserted_id:
+                    inserted_count += 1
+
+                    logging.info(
+                        "[DB] New attachment inserted: %s",
+                        new_doc["name"]
+                    )
+
+            except Exception as error:
+                logging.error(
+                    "[DB] Attachment insert error: %s",
+                    error,
+                    exc_info=True
+                )
+
+        # Retry unsent notifications, including older pending
+        # records from previous runs.
+        await self.retry_pending_notifications()
+
+        # Mark the topic processed only after its attachment
+        # records have been saved in MongoDB.
+        if topic_id:
+            await self.mark_topic_processed(
+                topic_id,
+                page_url
+            )
+
+        return inserted_count
+
+    # --------------------------------------------------------
+    # RETRY FAILED TELEGRAM NOTIFICATIONS
+    # --------------------------------------------------------
+
+    async def retry_pending_notifications(self, limit=10):
+        pending = self.links_coll.find(
+            {
+                "notification_sent": False,
+                "original_url": {"$exists": True}
+            }
+        ).sort(
+            "added_on", 1
+        ).limit(limit)
+
+        async for item in pending:
+            link = {
+                "name": item.get("name", "file"),
+                "link": item.get("original_url"),
+                "category": item.get("category", "Movies")
+            }
+
+            success = await send_new_link_notification(link)
+
+            if success:
+                await self.links_coll.update_one(
+                    {"_id": item["_id"]},
+                    {
+                        "$set": {
+                            "notification_sent": True,
+                            "notification_sent_at": datetime.utcnow()
+                        }
+                    }
+                )
+            else:
+                logging.warning(
+                    "Notification still pending: %s",
+                    item.get("name")
+                )
 
 
 # ============================================================
 # GLOBAL DATABASE INSTANCE
 # ============================================================
 
-db = Database(DATABASE_URL, "MadxBotz_Scrapper")
+db = Database(
+    DATABASE_URL,
+    "MadxBotz_Scrapper"
+)
