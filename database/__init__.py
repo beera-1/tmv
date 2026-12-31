@@ -1,10 +1,11 @@
-
 import os
 import re
+import html
 import asyncio
 import logging
+import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse, unquote
 
 import cloudscraper
@@ -22,6 +23,7 @@ os.makedirs("downloads", exist_ok=True)
 logging.basicConfig(level=logging.INFO)
 
 scraper = cloudscraper.create_scraper(delay=10, browser="chrome")
+_scraper_lock = threading.Lock()
 THUMB_PATH = os.path.join(os.path.dirname(__file__), "thumb.jpg")
 
 DOWNLOAD_LOCK = asyncio.Lock()
@@ -45,14 +47,16 @@ User = Client(
 # ============================================================
 
 def _download_sync(url: str, local_filename: str) -> bool:
+    response = None
     try:
-        response = scraper.get(url, stream=True, timeout=60)
-        response.raise_for_status()
+        with _scraper_lock:
+            response = scraper.get(url, stream=True, timeout=60)
+            response.raise_for_status()
 
-        with open(local_filename, "wb") as file:
-            for chunk in response.iter_content(chunk_size=1024 * 64):
-                if chunk:
-                    file.write(chunk)
+            with open(local_filename, "wb") as file:
+                for chunk in response.iter_content(chunk_size=1024 * 64):
+                    if chunk:
+                        file.write(chunk)
 
         return (
             os.path.exists(local_filename)
@@ -64,10 +68,11 @@ def _download_sync(url: str, local_filename: str) -> bool:
         return False
 
     finally:
-        try:
-            response.close()
-        except Exception:
-            pass
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
 
 
 async def download_file(url: str, local_filename: str) -> bool:
@@ -161,7 +166,7 @@ async def send_new_link_notification(link):
     # Unique local filename avoids collisions.
     local_filename = os.path.join(
         "downloads",
-        f"{uuid.uuid.uuid4().hex}_{filename}"
+        f"{uuid.uuid4().hex}_{filename}"
     )
 
     async with DOWNLOAD_LOCK:
@@ -177,9 +182,11 @@ async def send_new_link_notification(link):
                 logging.error("Could not download: %s", filename)
                 return False
 
+            safe_filename = html.escape(filename)
+            safe_category = html.escape(str(category))
             caption = (
-                f"<b>{filename}\n\n"
-                f"#{category} #1TMV\n\n"
+                f"<b>{safe_filename}\n\n"
+                f"#{safe_category} #1TMV\n\n"
                 f"Powered By ✨ @AddaFileZ</b>"
             )
 
@@ -204,10 +211,11 @@ async def send_new_link_notification(link):
             )
 
             # Optional RSS channel.
-            if "RSS_CHAT" in globals() and RSS_CHAT:
+            rss_chat = globals().get("RSS_CHAT")
+            if rss_chat:
                 try:
                     await User.send_document(
-                        chat_id=RSS_CHAT,
+                        chat_id=rss_chat,
                         document=local_filename,
                         thumb=thumb,
                         caption=caption
@@ -386,7 +394,7 @@ class Database:
                 "$set": {
                     "topic_id": str(topic_id),
                     "page_url": page_url,
-                    "processed_at": datetime.utcnow()
+                    "processed_at": datetime.now(timezone.utc)
                 }
             },
             upsert=True
@@ -431,7 +439,7 @@ class Database:
                 "link": link_path,
                 "original_url": original_url,
                 "category": link.get("category", "Movies"),
-                "added_on": datetime.utcnow(),
+                "added_on": datetime.now(timezone.utc),
                 "page_url": page_url,
                 "topic_id": str(topic_id) if topic_id else None,
                 "notification_sent": False
@@ -459,12 +467,8 @@ class Database:
                     exc_info=True
                 )
 
-        # Retry unsent notifications, including older pending
-        # records from previous runs.
         await self.retry_pending_notifications()
 
-        # Mark the topic processed only after its attachment
-        # records have been saved in MongoDB.
         if topic_id:
             await self.mark_topic_processed(
                 topic_id,
@@ -502,7 +506,7 @@ class Database:
                     {
                         "$set": {
                             "notification_sent": True,
-                            "notification_sent_at": datetime.utcnow()
+                            "notification_sent_at": datetime.now(timezone.utc)
                         }
                     }
                 )
