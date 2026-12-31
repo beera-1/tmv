@@ -77,6 +77,12 @@ def _download_sync(url: str, local_filename: str) -> bool:
 
 async def download_file(url: str, local_filename: str) -> bool:
     for attempt in range(1, 4):
+        if os.path.exists(local_filename):
+            try:
+                os.remove(local_filename)
+            except OSError:
+                pass
+
         success = await asyncio.to_thread(
             _download_sync,
             url,
@@ -147,6 +153,25 @@ def clean_filename(name: str) -> str:
     return name
 
 
+async def _send_document_with_name(chat_id, document_path, file_name, thumb, caption):
+    try:
+        return await User.send_document(
+            chat_id=chat_id,
+            document=document_path,
+            file_name=file_name,
+            thumb=thumb,
+            caption=caption
+        )
+    except TypeError:
+        # Fallback for Pyrogram/fork builds that do not accept file_name on send_document
+        return await User.send_document(
+            chat_id=chat_id,
+            document=document_path,
+            thumb=thumb,
+            caption=caption
+        )
+
+
 # ============================================================
 # SEND NEW LINK NOTIFICATION
 # Returns True only when the group upload and leech command
@@ -163,7 +188,7 @@ async def send_new_link_notification(link):
     filename = clean_filename(link.get("name", "file"))
     category = link.get("category", "Movies")
 
-    # Unique local filename avoids collisions.
+    # Unique local filename avoids collisions on disk without leaking UUID to Telegram.
     local_filename = os.path.join(
         "downloads",
         f"{uuid.uuid4().hex}_{filename}"
@@ -193,9 +218,10 @@ async def send_new_link_notification(link):
             thumb = THUMB_PATH if os.path.exists(THUMB_PATH) else None
 
             # Upload to main group.
-            sent_msg = await User.send_document(
+            sent_msg = await _send_document_with_name(
                 chat_id=GROUP_ID,
-                document=local_filename,
+                document_path=local_filename,
+                file_name=filename,
                 thumb=thumb,
                 caption=caption
             )
@@ -214,9 +240,10 @@ async def send_new_link_notification(link):
             rss_chat = globals().get("RSS_CHAT")
             if rss_chat:
                 try:
-                    await User.send_document(
+                    await _send_document_with_name(
                         chat_id=rss_chat,
-                        document=local_filename,
+                        document_path=local_filename,
+                        file_name=filename,
                         thumb=thumb,
                         caption=caption
                     )
