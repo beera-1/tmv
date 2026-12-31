@@ -4,16 +4,15 @@ import logging
 import re
 import traceback
 from datetime import datetime
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin
 
 import aiohttp
 from aiohttp import web
 from bs4 import BeautifulSoup
 import cloudscraper
-from pyrogram import Client
 
 from configs import *
-from database import db
+from database import db, User
 
 
 # ============================================================
@@ -25,31 +24,18 @@ scraper = cloudscraper.create_scraper(
     browser="chrome"
 )
 
-# Valid forum topic URL:
-# /index.php?/forums/topic/202544-reality-2026-title
-#
-# Allows short legitimate titles too, but rejects empty slugs
-# and pagination/index links.
+PROCESS_LOCK = asyncio.Lock()
 
+# Matches valid 5+ digit topic IDs.
+# Supports normal IPS topic URLs and trailing slashes.
 TOPIC_REGEX = re.compile(
-    r"/index\.php\?/forums/topic/([1-9]\d{4,})-([a-z0-9][a-z0-9-]*)(?=$|[&#])",
+    r"/index\.php\?/forums/topic/([1-9]\d{4,})-([a-z0-9][a-z0-9-]*)",
     re.IGNORECASE
 )
 
-# Runtime duplicate protection.
-# Persistent duplicate protection requires database.py support.
-PROCESSED_TOPICS = set()
-
-# Prevent overlapping scraper cycles.
-PROCESS_LOCK = asyncio.Lock()
-
-MAX_TOPICS = 20
-SCRAPE_INTERVAL = 60
-TOPIC_DELAY = 2
-
 
 # ============================================================
-# UTILITIES & CATEGORIZATION
+# URL UTILITIES
 # ============================================================
 
 def fix_url(href: str) -> str:
@@ -58,30 +44,44 @@ def fix_url(href: str) -> str:
 
     href = href.strip()
 
-    if href.startswith(("http://", "https://")):
+    if href.startswith("//"):
+        return "https:" + href
+
+    if href.startswith("http://") or href.startswith("https://"):
         return href
 
     return urljoin(BASE_URL, href)
 
 
 def get_topic_id(url: str):
-    match = TOPIC_REGEX.search(url)
-    return match.group(1) if match else None
+    if not url:
+        return None
 
+    match = TOPIC_REGEX.search(url)
+
+    if match:
+        return match.group(1)
+
+    return None
+
+
+# ============================================================
+# CATEGORIZATION
+# ============================================================
 
 def categorize_content(title: str) -> str:
     t = title.lower()
 
     series_patterns = [
-        r"\bs\d{1,2}\b",
-        r"\bep\s?\d+\b",
-        r"\bepisode\b",
-        r"\bseason\b",
-        r"\bcomplete\b"
+        r"s\d{1,2}",
+        r"ep\s?\d+",
+        r"episode",
+        r"season",
+        r"complete"
     ]
 
     if (
-        any(re.search(p, t) for p in series_patterns)
+        any(re.search(pattern, t) for pattern in series_patterns)
         or "web series" in t
         or "tv show" in t
     ):
@@ -129,16 +129,17 @@ async def fetch(url):
         )
 
         if response.status_code == 404:
-            logging.warning(f"Page not found (404): {url}")
+            logging.warning("Page not found (404): %s", url)
             return None
 
         response.raise_for_status()
-
         return response.text
 
-    except Exception as e:
+    except Exception as error:
         logging.error(
-            f"Error fetching {url}: {e}",
+            "Error fetching %s: %s",
+            url,
+            error,
             exc_info=True
         )
         return None
@@ -152,13 +153,11 @@ async def parse_links(html):
     soup = BeautifulSoup(html, "html.parser")
 
     links = []
-    seen_ids = set()
+    seen_topic_ids = set()
 
-    for link in soup.find_all("a", href=True):
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"].strip()
 
-        href = link["href"].strip()
-
-        # Match only actual topic URLs.
         match = TOPIC_REGEX.search(href)
 
         if not match:
@@ -166,22 +165,24 @@ async def parse_links(html):
 
         topic_id = match.group(1)
 
-        # Avoid duplicate topic IDs.
-        if topic_id in seen_ids:
+        # Prevent duplicate topic links on the same page.
+        if topic_id in seen_topic_ids:
             continue
 
-        seen_ids.add(topic_id)
+        seen_topic_ids.add(topic_id)
 
-        clean_href = href.split("&")[0].rstrip("/")
-        clean_href = fix_url(clean_href)
+        # Keep the topic URL clean.
+        clean_href = href.split("&", 1)[0].rstrip("/")
 
-        if not clean_href:
-            continue
+        full_url = fix_url(clean_href)
 
-        links.append(clean_href)
+        if full_url:
+            links.append(full_url)
 
-        if len(links) >= MAX_TOPICS:
-            break
+    logging.info(
+        "Found %s valid unique topic links.",
+        len(links)
+    )
 
     return links
 
@@ -191,19 +192,35 @@ async def parse_links(html):
 # ============================================================
 
 async def fetch_attachments(page_url):
-
     html = await fetch(page_url)
 
     if not html:
         return None
 
+    topic_id = get_topic_id(page_url)
+
+    if not topic_id:
+        logging.warning(
+            "Could not identify topic ID: %s",
+            page_url
+        )
+        return None
+
+    # Persistent duplicate-topic protection.
+    if await db.is_topic_processed(topic_id):
+        logging.info(
+            "Skipping already processed topic: %s",
+            topic_id
+        )
+        return None
+
     episode_pattern = re.compile(
-        r"\bE(?:P)?(\d{1,2})\b",
+        r"E(?:P)?(\d{1,2})",
         re.IGNORECASE
     )
 
     non_episode_regex = re.compile(
-        r"\bS(\d{1,2})\s*(?:E|EP)?\s*\(?(\d+(?:-\d+)?)\)?",
+        r"S(\d{1,2})\s*(?:E|EP)?\s*\(?(\d+(?:-\d+)?)\)?",
         re.IGNORECASE
     )
 
@@ -238,48 +255,38 @@ async def fetch_attachments(page_url):
 
     search_scope = content_div if content_div else soup
 
-    seen_attachments = set()
-
-    for link in search_scope.find_all("a", href=True):
-
-        href = link["href"].strip()
+    for anchor in search_scope.find_all("a", href=True):
+        href = anchor["href"]
 
         if "attachment.php" not in href.lower():
             continue
 
-        attachment_url = fix_url(href)
-
-        if not attachment_url or attachment_url in seen_attachments:
-            continue
-
-        seen_attachments.add(attachment_url)
-
-        link_text = link.get_text(" ", strip=True)
+        link_text = anchor.get_text(
+            " ",
+            strip=True
+        )
 
         if not link_text:
             continue
 
-        # Find attachment size near the link.
         size_in_bytes = None
 
-        for sib in link.find_all_next(string=True, limit=6):
-
-            size_match = re.search(
+        # Find attachment size in nearby text.
+        for sibling in anchor.find_all_next(
+            string=True,
+            limit=8
+        ):
+            if re.search(
                 r"\d+(?:\.\d+)?\s*(?:GB|MB)",
-                str(sib),
+                str(sibling),
                 re.IGNORECASE
-            )
-
-            if size_match:
-                size_in_bytes = get_size_in_bytes(
-                    size_match.group(0)
-                )
+            ):
+                size_in_bytes = get_size_in_bytes(sibling)
                 break
 
         if not size_in_bytes:
             size_in_bytes = get_size_in_bytes(link_text)
 
-        # Clean filename without removing extensions or prefixes.
         clean_link_text = tamilmv_domain_regex.sub(
             "",
             link_text,
@@ -301,7 +308,7 @@ async def fetch_attachments(page_url):
 
         item = {
             "name": clean_link_text,
-            "link": attachment_url,
+            "link": fix_url(href),
             "size_bytes": size_in_bytes,
             "category": categorize_content(clean_link_text)
         }
@@ -313,7 +320,6 @@ async def fetch_attachments(page_url):
         season_match = non_episode_regex.search(link_text)
 
         if season_match:
-
             season_number = int(season_match.group(1))
             episode_range = season_match.group(2)
 
@@ -354,30 +360,27 @@ async def fetch_attachments(page_url):
         episode_matches = episode_pattern.findall(link_text)
 
         if episode_matches:
-
             current_episode_number = max(
                 int(ep) for ep in episode_matches
             )
 
             if current_episode_number > highest_episode_number:
-
                 highest_episode_number = current_episode_number
                 highest_episode_links = [item]
 
             elif current_episode_number == highest_episode_number:
-
                 highest_episode_links.append(item)
 
             continue
 
         # ----------------------------------------------------
-        # MOVIE QUALITY LINKS
+        # MOVIE / OTHER QUALITIES
         # ----------------------------------------------------
 
         all_qualities.append(item)
 
     # --------------------------------------------------------
-    # SELECT FINAL LINKS
+    # SELECT FINAL ATTACHMENTS
     # --------------------------------------------------------
 
     if season_based_links:
@@ -391,35 +394,70 @@ async def fetch_attachments(page_url):
 
     if not final_links:
         logging.info(
-            f"No attachments found: {page_url}"
+            "No attachments found in topic: %s",
+            page_url
         )
         return None
 
-    # --------------------------------------------------------
-    # CREATE DOCUMENT
-    # --------------------------------------------------------
+    # Remove duplicate attachment URLs inside this topic.
+    unique_links = []
+    seen_links = set()
+
+    for item in final_links:
+        link_url = item.get("link")
+
+        if not link_url or link_url in seen_links:
+            continue
+
+        seen_links.add(link_url)
+        unique_links.append(item)
+
+    if not unique_links:
+        return None
 
     document = {
+        "topic_id": topic_id,
         "page_url": page_url,
         "img_url": img_url,
-        "links": final_links,
-        "added_on": datetime.utcnow(),
+        "links": unique_links,
+        "added_on": datetime.utcnow()
     }
 
-    # Save to existing database method.
     await db.add_document(document)
+
+    logging.info(
+        "Finished processing topic %s (%s attachments).",
+        topic_id,
+        len(unique_links)
+    )
 
     return document
 
 
 # ============================================================
-# MAIN PROCESSING
+# MAIN PROCESSING LOOP
 # ============================================================
 
 async def start_processing():
+    # Prevent overlapping scraping cycles.
+    if PROCESS_LOCK.locked():
+        logging.warning(
+            "Previous scraping cycle is still running. Skipping."
+        )
+        return
 
-    # Prevent overlapping scraper cycles.
     async with PROCESS_LOCK:
+        logging.info("Starting scraper cycle...")
+
+        # Retry failed Telegram notifications.
+        try:
+            await db.retry_pending_notifications()
+        except Exception as error:
+            logging.error(
+                "Pending notification retry failed: %s",
+                error,
+                exc_info=True
+            )
 
         main_page_html = await fetch(BASE_URL)
 
@@ -433,69 +471,54 @@ async def start_processing():
 
         if not fetched_links:
             logging.warning(
-                "No valid topic links found!"
+                "No valid topic links found."
             )
             return
 
-        new_topics = 0
-        skipped_topics = 0
-        failed_topics = 0
+        processed_count = 0
+        skipped_count = 0
 
-        for li_link in fetched_links:
-
-            topic_id = get_topic_id(li_link)
+        for topic_url in fetched_links:
+            topic_id = get_topic_id(topic_url)
 
             if not topic_id:
-                logging.warning(
-                    f"Skipping invalid topic URL: {li_link}"
-                )
                 continue
-
-            # Skip topics already processed in this runtime.
-            if topic_id in PROCESSED_TOPICS:
-                skipped_topics += 1
-                continue
-
-            logging.info(
-                f"Fetching attachments from {li_link}"
-            )
 
             try:
-
-                result = await fetch_attachments(li_link)
-
-                if result:
-
-                    # Mark only after successful database insertion.
-                    PROCESSED_TOPICS.add(topic_id)
-
-                    new_topics += 1
+                if await db.is_topic_processed(topic_id):
+                    skipped_count += 1
 
                     logging.info(
-                        f"Successfully processed topic: {topic_id}"
+                        "Already processed; skipping topic %s",
+                        topic_id
                     )
+                    continue
 
-                else:
+                logging.info(
+                    "Fetching topic %s: %s",
+                    topic_id,
+                    topic_url
+                )
 
-                    failed_topics += 1
+                result = await fetch_attachments(topic_url)
 
-            except Exception as e:
+                if result:
+                    processed_count += 1
 
-                failed_topics += 1
-
+            except Exception as error:
                 logging.error(
-                    f"Error processing {li_link}: {e}",
+                    "Error processing topic %s: %s",
+                    topic_url,
+                    error,
                     exc_info=True
                 )
 
-            await asyncio.sleep(TOPIC_DELAY)
+            await asyncio.sleep(2)
 
         logging.info(
-            "Scraping cycle completed | "
-            f"New: {new_topics} | "
-            f"Skipped: {skipped_topics} | "
-            f"Failed: {failed_topics} | "
-            f"Runtime processed: {len(PROCESSED_TOPICS)}"
+            "Scraper cycle completed. Processed: %s | Skipped: %s",
+            processed_count,
+            skipped_count
         )
 
 
@@ -512,7 +535,6 @@ async def root_route_handler(request):
 
 
 async def web_server():
-
     web_app = web.Application(
         client_max_size=30000000
     )
@@ -523,60 +545,30 @@ async def web_server():
 
 
 # ============================================================
-# USER SESSION
-# ============================================================
-
-User = Client(
-    "User",
-    session_string=USER_SESSION_STRING,
-    api_hash=API_HASH,
-    api_id=API_ID
-)
-
-
-# ============================================================
-# SCRAPER LOOP
+# BACKGROUND SCRAPER
 # ============================================================
 
 async def ping_server():
-
     while True:
-
-        cycle_started = asyncio.get_running_loop().time()
-
         try:
             await start_processing()
 
-        except Exception as e:
-
+        except Exception as error:
             logging.error(
-                f"Unexpected scraper error: {e}",
+                "Unexpected scraper error: %s",
+                error,
                 exc_info=True
             )
 
-        # Wait 60 seconds after the cycle completes.
-        # This avoids overlapping or back-to-back cycles.
-        elapsed = (
-            asyncio.get_running_loop().time()
-            - cycle_started
-        )
-
-        wait_time = max(
-            5,
-            SCRAPE_INTERVAL - elapsed
-        )
-
-        await asyncio.sleep(wait_time)
+        await asyncio.sleep(60)
 
 
 # ============================================================
-# SERVER PING & USER STARTUP
+# USER SESSION & MAIN SERVER PING
 # ============================================================
 
 async def ping_main_server():
-
     try:
-
         if not User.is_connected:
             await User.start()
 
@@ -587,41 +579,35 @@ async def ping_main_server():
             "User Session Started"
         )
 
-    except Exception as e:
-
+    except Exception as error:
         logging.error(
-            f"Error Starting User: {e}",
+            "Error Starting User: %s",
+            error,
             exc_info=True
         )
 
     while True:
-
         await asyncio.sleep(250)
 
         try:
-
-            timeout = aiohttp.ClientTimeout(
-                total=10
-            )
+            timeout = aiohttp.ClientTimeout(total=10)
 
             async with aiohttp.ClientSession(
                 timeout=timeout
             ) as session:
 
-                async with session.get(SERVER_URL) as resp:
-
+                async with session.get(SERVER_URL) as response:
                     logging.info(
-                        f"Pinged server with response: {resp.status}"
+                        "Pinged server with response: %s",
+                        response.status
                     )
 
         except (asyncio.TimeoutError, TimeoutError):
-
             logging.warning(
                 "Couldn't connect to the site URL."
             )
 
         except Exception:
-
             traceback.print_exc()
 
 
@@ -630,11 +616,8 @@ async def ping_main_server():
 # ============================================================
 
 async def stop_user():
-
     try:
-
         if User.is_connected:
-
             await User.send_message(
                 GROUP_ID,
                 "User Session Stopped"
@@ -642,13 +625,11 @@ async def stop_user():
 
             await User.stop()
 
-            logging.info(
-                "User Session Stopped"
-            )
+            logging.info("User Session Stopped")
 
-    except Exception as e:
-
+    except Exception as error:
         logging.error(
-            f"Error stopping User: {e}",
+            "Error stopping User: %s",
+            error,
             exc_info=True
         )
